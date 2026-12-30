@@ -302,11 +302,14 @@ func (p *staleProvider) Metadata() openfeature.Metadata {
 }
 
 func (p *staleProvider) Init(openfeature.EvaluationContext) error {
+	return nil
+}
+
+func (p *staleProvider) emitStale() {
 	p.events <- openfeature.Event{
 		ProviderName: "StaleProvider",
 		EventType:    openfeature.ProviderStale,
 	}
-	return nil
 }
 
 func (p *staleProvider) Shutdown() {}

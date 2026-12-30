@@ -49,6 +49,8 @@ type evalV2State struct {
 	fallbackRaw      string
 	evalAttrs        map[string]any
 	originalAttrs    map[string]any
+	lastPassedCtx    openfeature.EvaluationContext
+	hasPassedCtx     bool
 	hasModifiableCtx bool
 	evalOptions      []openfeature.Option
 	recordedHooks    *[]string
@@ -172,6 +174,8 @@ func (s *evalV2State) aNamedStatusProvider(ctx context.Context, kind string) err
 		if err := s.api.SetProviderAndWait(ctx, provider); err != nil {
 			return err
 		}
+		// Emit STALE after SetProviderAndWait completes so initialization READY does not race ahead or overwrite STALE.
+		provider.emitStale()
 		targetState = openfeature.StaleState
 	default:
 		return fmt.Errorf("unsupported provider kind %q", kind)
@@ -280,6 +284,8 @@ func (s *evalV2State) evaluate(ctx context.Context, opts []openfeature.Option) e
 	}
 
 	evalCtx := openfeature.NewEvaluationContext("", s.evalAttrs)
+	s.lastPassedCtx = evalCtx
+	s.hasPassedCtx = true
 
 	switch s.flagType {
 	case "Boolean":
@@ -503,8 +509,11 @@ func (s *evalV2State) theHookOrderShouldBeMaintained() error {
 }
 
 func (s *evalV2State) theOriginalEvaluationContextShouldRemainUnmodified() error {
-	if !s.hasModifiableCtx {
-		return errors.New("modifiable evaluation context was not initialized")
+	if !s.hasModifiableCtx || !s.hasPassedCtx {
+		return errors.New("modifiable evaluation context was not initialized or passed")
+	}
+	if !reflect.DeepEqual(s.lastPassedCtx.Attributes(), s.originalAttrs) {
+		return fmt.Errorf("passed evaluation context modified: got %#v, want %#v", s.lastPassedCtx.Attributes(), s.originalAttrs)
 	}
 	if !reflect.DeepEqual(s.evalAttrs, s.originalAttrs) {
 		return fmt.Errorf("evaluation context modified: got %#v, want %#v", s.evalAttrs, s.originalAttrs)
@@ -513,15 +522,10 @@ func (s *evalV2State) theOriginalEvaluationContextShouldRemainUnmodified() error
 }
 
 func (s *evalV2State) theEvaluationDetailsShouldBeImmutable(ctx context.Context) error {
-	// Mutating a local copy of returned evaluation details must not affect subsequent evaluations.
+	// Mutating returned evaluation details (including FlagMetadata) must not affect subsequent evaluations.
 	copyDetails := s.lastDetails
 	copyDetails.FlagKey = "mutated-flag"
 	copyDetails.Variant = "mutated-variant"
-	if copyDetails.FlagMetadata != nil {
-		mutated := maps.Clone(copyDetails.FlagMetadata)
-		mutated["injected"] = "mutated"
-		copyDetails.FlagMetadata = mutated
-	}
 
 	next, err := s.client.BooleanValueDetails(ctx, s.flagKey, false, openfeature.NewEvaluationContext("", s.evalAttrs))
 	if err != nil {
@@ -529,6 +533,24 @@ func (s *evalV2State) theEvaluationDetailsShouldBeImmutable(ctx context.Context)
 	}
 	if next.FlagKey != s.lastDetails.FlagKey || next.Variant != s.lastDetails.Variant {
 		return fmt.Errorf("subsequent evaluation affected by mutated copy: %#v vs %#v", next, s.lastDetails)
+	}
+
+	firstMeta, err := s.client.BooleanValueDetails(ctx, "metadata-flag", false, openfeature.NewEvaluationContext("", s.evalAttrs))
+	if err != nil {
+		return err
+	}
+	if len(firstMeta.FlagMetadata) == 0 {
+		return errors.New("expected non-empty flag metadata for metadata-flag")
+	}
+	baselineMeta := maps.Clone(firstMeta.FlagMetadata)
+	firstMeta.FlagMetadata["injected"] = "mutated"
+
+	nextMeta, err := s.client.BooleanValueDetails(ctx, "metadata-flag", false, openfeature.NewEvaluationContext("", s.evalAttrs))
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(nextMeta.FlagMetadata, baselineMeta) {
+		return fmt.Errorf("subsequent evaluation metadata affected by direct mutation: got %#v, want %#v", nextMeta.FlagMetadata, baselineMeta)
 	}
 	return nil
 }
